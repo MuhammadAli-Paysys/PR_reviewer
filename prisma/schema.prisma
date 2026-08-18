@@ -1,0 +1,313 @@
+// ─────────────────────────────────────────────────────────────────────
+// PR Reviewer — Prisma Schema
+// PostgreSQL
+// ─────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────────────
+
+/// Lifecycle states for an AI review job.
+enum ReviewStatus {
+  QUEUED      // Job enqueued in BullMQ, waiting for a worker
+  PROCESSING  // Worker is fetching files and/or running AI analysis
+  COMPLETED   // Review finished successfully, comments persisted
+  FAILED      // Review failed — see Review.failureReason
+}
+
+/// Overall risk assessment produced by the AI reviewer.
+enum RiskLevel {
+  NONE      // No issues found
+  LOW       // Minor style / suggestions
+  MEDIUM    // Worth addressing before merge
+  HIGH      // Likely bugs, security, or breaking changes
+  CRITICAL  // Must-fix before merge
+}
+
+/// Severity of an individual review comment / finding.
+enum CommentSeverity {
+  INFO      // Informational, no action needed
+  WARNING   // Potential issue, should review
+  ERROR     // Likely bug or problem
+  CRITICAL  // Must-fix
+}
+
+/// Category of a review comment — used for filtering and analytics.
+enum CommentCategory {
+  SECURITY       // Vulnerabilities, secrets, unsafe patterns
+  PERFORMANCE    // Inefficient code, N+1 queries, etc.
+  CORRECTNESS    // Logic errors, race conditions, null refs
+  MAINTAINABILITY// Readability, complexity, naming
+  STYLE          // Formatting, conventions
+  TEST_COVERAGE  // Missing or inadequate tests
+  DOCUMENTATION  // Missing or incorrect docs
+  DEPENDENCY     // Dependency risks, outdated packages
+  OTHER          // Uncategorized
+}
+
+/// State of a GitHub pull request (mirrors GitHub's API).
+enum PullRequestState {
+  OPEN
+  CLOSED
+  MERGED
+}
+
+/// How a review was triggered.
+enum ReviewTrigger {
+  MANUAL    // User submitted a PR URL via POST /reviews
+  WEBHOOK   // GitHub App webhook (future)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Models
+// ─────────────────────────────────────────────────────────────────────
+
+/// Application user (the person who triggers manual reviews).
+/// In the first version this may be a single shared account; later it
+/// maps to authenticated users of the web UI.
+model User {
+  id        String   @id @default(uuid())
+  email     String?  @unique
+  name      String?
+  avatarUrl String?
+
+  // Relations
+  reviews   Review[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("users")
+}
+
+/// A GitHub repository that has been reviewed at least once.
+/// De-duplicated by `githubRepositoryId` (GitHub's internal numeric ID).
+model Repository {
+  id String @id @default(uuid())
+
+  /// GitHub's internal repository ID (numeric, stable across renames).
+  githubRepositoryId BigInt @unique
+  owner              String
+  name               String
+  /// "owner/name" — denormalized for fast display and lookups.
+  fullName           String @unique
+  htmlUrl            String
+
+  // Relations
+  pullRequests   PullRequest[]
+  configuration  ReviewConfiguration?
+  installation   GitHubInstallation? @relation(fields: [installationId], references: [installationId], onDelete: SetNull)
+
+  /// Optional link to a GitHub App installation (future).
+  installationId BigInt?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([owner, name])
+  @@index([installationId])
+  @@map("repositories")
+}
+
+/// A GitHub pull request within a repository.
+/// De-duplicated by (repositoryId, number) — a PR number is unique per repo.
+model PullRequest {
+  id String @id @default(uuid())
+
+  /// GitHub's internal pull request node ID (numeric).
+  githubPullRequestId BigInt @unique
+
+  repositoryId String
+  repository   Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  number      Int
+  title       String
+  description String?
+  htmlUrl     String
+  baseBranch  String
+  headBranch  String
+  baseSha     String
+  headSha     String
+  state       PullRequestState @default(OPEN)
+
+  author      String?
+
+  // Relations
+  reviews Review[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([repositoryId, number])
+  @@index([state])
+  @@index([headSha])
+  @@map("pull_requests")
+}
+
+/// An AI review run for a specific pull request at a specific commit.
+///
+/// The same PR can have many reviews — one per push / manual trigger.
+/// `reviewedHeadSha` pins each review to the exact commit that was
+/// analyzed, so stale reviews are never confused with fresh ones.
+model Review {
+  id     String       @id @default(uuid())
+  status ReviewStatus @default(QUEUED)
+
+  /// Overall risk level — set by the worker after analysis completes.
+  riskLevel RiskLevel?
+
+  /// AI-generated summary of the entire review.
+  summary String?
+
+  /// Populated when status = FAILED — human-readable error.
+  failureReason String?
+
+  /// The exact commit SHA that was reviewed. This may differ from the
+  /// PR's current headSha if new commits were pushed after the review
+  /// was queued. Storing it makes it possible to detect stale reviews
+  /// and to re-review only when the SHA changes.
+  reviewedHeadSha String?
+
+  /// How this review was triggered.
+  trigger ReviewTrigger @default(MANUAL)
+
+  // ── Relations ──────────────────────────────────────────────────────
+  pullRequestId String
+  pullRequest   PullRequest @relation(fields: [pullRequestId], references: [id], onDelete: Cascade)
+
+  userId String?
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  comments ReviewComment[]
+  usage    ReviewUsage?
+
+  // ── Timestamps ─────────────────────────────────────────────────────
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([pullRequestId])
+  @@index([status])
+  @@index([trigger])
+  @@index([reviewedHeadSha])
+  @@map("reviews")
+}
+
+/// A single AI finding / comment within a review.
+model ReviewComment {
+  id        String @id @default(uuid())
+  reviewId  String
+  review    Review @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  filePath  String
+  line      Int?
+
+  severity  CommentSeverity
+  category  CommentCategory
+
+  title       String
+  description String
+  suggestion  String?
+  confidence  Float    // 0.0 – 1.0
+
+  /// If the comment was posted back to GitHub, this stores the GitHub
+  /// comment ID so we can update or resolve it later.
+  githubCommentId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([reviewId])
+  @@index([filePath])
+  @@index([severity])
+  @@map("review_comments")
+}
+
+/// Token usage and cost tracking for a single review.
+/// One-to-one with Review — created when the AI analysis finishes.
+model ReviewUsage {
+  id        String @id @default(uuid())
+  reviewId  String @unique
+  review    Review @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  promptTokens     Int
+  completionTokens Int
+  totalTokens      Int
+  estimatedCost    Float    // in USD
+  model            String   // e.g. "gpt-4o", "claude-3-5-sonnet"
+  processingDuration Int    // in milliseconds
+
+  createdAt DateTime @default(now())
+
+  @@index([model])
+  @@map("review_usages")
+}
+
+/// Per-repository review configuration (which categories to check,
+/// severity thresholds, excluded paths, etc.).
+/// Falls back to system defaults when no row exists for a repository.
+model ReviewConfiguration {
+  id           String @id @default(uuid())
+  repositoryId String @unique
+  repository   Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  /// Which comment categories to include in reviews.
+  enabledCategories CommentCategory[]
+
+  /// Minimum severity to report — lower-severity findings are filtered out.
+  minSeverity CommentSeverity @default(INFO)
+
+  /// Glob patterns for files to exclude from review (e.g. ["**/*.lock", "dist/**"]).
+  excludedPaths String[]
+
+  /// Whether to post comments back to GitHub as PR review comments.
+  postCommentsToGithub Boolean @default(false)
+
+  /// Maximum number of comments to post per review (prevents spam).
+  maxComments Int @default(50)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("review_configurations")
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Future entity — GitHub App installation
+// ─────────────────────────────────────────────────────────────────────
+
+/// A GitHub App installation — enables automatic webhook-triggered reviews.
+/// Not used in the first version (PAT auth), but the schema is ready so
+/// the migration is additive when GitHub App support is added.
+model GitHubInstallation {
+  /// GitHub installation ID (numeric).
+  installationId BigInt @id
+
+  /// The GitHub account/org that installed the app.
+  accountLogin String
+  accountType  String // "User" | "Organization"
+
+  /// Encrypted installation token (short-lived, refreshed by a background job).
+  /// Null when no token is currently cached.
+  accessToken String?
+  tokenExpiresAt DateTime?
+
+  // Relations
+  repositories Repository[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([accountLogin])
+  @@map("github_installations")
+}

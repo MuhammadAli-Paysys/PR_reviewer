@@ -1,0 +1,171 @@
+# ─────────────────────────────────────────────────────────────────────
+# AI Pull Request Reviewer — Docker Compose (Development)
+# ─────────────────────────────────────────────────────────────────────
+# Brings up the full stack: frontend, api, worker, postgres, redis.
+#
+# Usage:
+#   cp .env.example .env   # then fill in your credentials
+#   docker compose up --build
+#
+# The API and worker share the same Docker image (./Dockerfile) but
+# run with different APP_ROLE values:
+#   api    → HTTP server on port 3000 + queue producer
+#   worker → BullMQ background processor (no HTTP port)
+# ─────────────────────────────────────────────────────────────────────
+
+services:
+  # ── PostgreSQL ──────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pr_reviewer}
+      POSTGRES_USER: ${POSTGRES_USER:-pr_reviewer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pr_reviewer} -d ${POSTGRES_DB:-pr_reviewer}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - pr-reviewer-net
+
+  # ── Redis ───────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - pr-reviewer-net
+
+  # ── NestJS API ──────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      target: development
+    restart: unless-stopped
+    environment:
+      NODE_ENV: development
+      APP_ROLE: api
+      PORT: 3000
+      # ── Database ───────────────────────────────────────────────────
+      # Use the service name `postgres` — NOT localhost.
+      # Inside a Docker network, each service is reachable by its name.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pr_reviewer}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-pr_reviewer}?schema=public
+      # ── Redis ─────────────────────────────────────────────────────
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      # ── GitHub ────────────────────────────────────────────────────
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?Set GITHUB_TOKEN in .env}
+      GITHUB_API_URL: https://api.github.com
+      # ── LLM ───────────────────────────────────────────────────────
+      LLM_API_KEY: ${LLM_API_KEY:?Set LLM_API_KEY in .env}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o}
+      LLM_API_ENDPOINT: ${LLM_API_ENDPOINT:-https://api.openai.com/v1/chat/completions}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-4096}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-3}
+      LLM_RETRY_BASE_DELAY_MS: ${LLM_RETRY_BASE_DELAY_MS:-1000}
+      LLM_TIMEOUT_MS: ${LLM_TIMEOUT_MS:-120000}
+    volumes:
+      # Hot reload: mount source code into the container.
+      - ./src:/app/src
+      - ./prisma:/app/prisma
+      - ./test:/app/test
+      # Persist generated Prisma client across rebuilds.
+      - /app/node_modules
+      - /app/generated
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pr-reviewer-net
+
+  # ── NestJS Worker ───────────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      target: development
+    restart: unless-stopped
+    environment:
+      NODE_ENV: development
+      APP_ROLE: worker
+      # ── Database ───────────────────────────────────────────────────
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pr_reviewer}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-pr_reviewer}?schema=public
+      # ── Redis ─────────────────────────────────────────────────────
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      # ── GitHub ────────────────────────────────────────────────────
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?Set GITHUB_TOKEN in .env}
+      GITHUB_API_URL: https://api.github.com
+      # ── LLM ───────────────────────────────────────────────────────
+      LLM_API_KEY: ${LLM_API_KEY:?Set LLM_API_KEY in .env}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o}
+      LLM_API_ENDPOINT: ${LLM_API_ENDPOINT:-https://api.openai.com/v1/chat/completions}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-4096}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-3}
+      LLM_RETRY_BASE_DELAY_MS: ${LLM_RETRY_BASE_DELAY_MS:-1000}
+      LLM_TIMEOUT_MS: ${LLM_TIMEOUT_MS:-120000}
+      # ── Worker tuning ─────────────────────────────────────────────
+      REVIEW_WORKER_CONCURRENCY: ${REVIEW_WORKER_CONCURRENCY:-1}
+    volumes:
+      - ./src:/app/src
+      - ./prisma:/app/prisma
+      - ./test:/app/test
+      - /app/node_modules
+      - /app/generated
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pr-reviewer-net
+
+  # ── Frontend (Vite dev server) ──────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      target: development
+    restart: unless-stopped
+    environment:
+      # Vite dev server proxy target — use the Docker service name, not localhost.
+      VITE_API_PROXY_TARGET: http://api:3000
+    volumes:
+      - ./frontend/src:/app/src
+      - /app/node_modules
+    ports:
+      - "5173:5173"
+    depends_on:
+      api:
+        condition: service_started
+    networks:
+      - pr-reviewer-net
+
+# ── Named volumes ─────────────────────────────────────────────────────
+volumes:
+  postgres_data:
+  redis_data:
+
+# ── Network ───────────────────────────────────────────────────────────
+networks:
+  pr-reviewer-net:
+    driver: bridge

@@ -1,0 +1,50 @@
+# Dependencies
+node_modules
+frontend/node_modules
+
+# Build output
+dist
+generated
+frontend/dist
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Docker
+Dockerfile
+docker-compose.yml
+docker-compose.*.yml
+.dockerignore
+
+# Git
+.git
+.gitignore
+
+# IDE
+.vscode
+.idea
+
+# AI tooling / agent skills (symlinks break Docker build context)
+.claude
+.agents
+.windsurf
+skills-lock.json
+
+# Test / coverage
+coverage
+*.spec.ts
+test/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Documentation
+README.md
+*.md
