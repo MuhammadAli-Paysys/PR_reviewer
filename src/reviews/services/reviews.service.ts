@@ -152,7 +152,9 @@ export class ReviewsService {
       );
     }
 
-    // If QUEUED, no worker is processing it yet — mark STOPPED immediately.
+    // If QUEUED, no worker is processing it yet — mark STOPPED immediately
+    // and remove the pending job from the BullMQ queue so it is never
+    // picked up by a worker.
     if (review.status === ReviewStatus.QUEUED) {
       await this.prisma.review.update({
         where: { id: reviewId },
@@ -164,19 +166,42 @@ export class ReviewsService {
         },
       });
 
+      // Remove the pending job from the queue.  The job was enqueued
+      // with `jobId = reviewId`, so we can remove it by that ID.
+      // If the job was already picked up or removed (e.g. by
+      // removeOnComplete), this is a no-op — log and continue.
+      try {
+        await this.reviewQueue.remove(reviewId);
+      } catch (error) {
+        this.logger.warn(
+          `Failed to remove review ${reviewId} from queue: ${this.formatError(error)}`,
+        );
+      }
+
       this.logger.log(`Review ${reviewId} was QUEUED — marked STOPPED immediately`);
       return { id: reviewId, status: ReviewStatus.STOPPED };
     }
 
     // PROCESSING — set STOPPING and let the worker handle it.
-    await this.prisma.review.update({
-      where: { id: reviewId },
+    // Use a conditional updateMany so the write only applies if the
+    // status is still PROCESSING.  This closes the race window between
+    // the initial read above and this write: if the worker has already
+    // moved the review to a terminal state, the update is a no-op and
+    // we report the conflict to the caller.
+    const result = await this.prisma.review.updateMany({
+      where: { id: reviewId, status: ReviewStatus.PROCESSING },
       data: {
         status: ReviewStatus.STOPPING,
         cancelRequested: true,
         currentStage: ReviewStage.STOPPING,
       },
     });
+
+    if (result.count === 0) {
+      throw new ConflictException(
+        `Review "${reviewId}" status changed concurrently — could not transition to STOPPING.`,
+      );
+    }
 
     this.logger.log(`Review ${reviewId} cancellation requested — marked STOPPING`);
     return { id: reviewId, status: ReviewStatus.STOPPING };
@@ -304,7 +329,14 @@ export class ReviewsService {
     const payload: ReviewJobPayload = { reviewId };
 
     try {
-      await this.reviewQueue.add('review', payload, REVIEW_QUEUE_JOB_OPTIONS);
+      // Use the reviewId as the BullMQ jobId so the job can be
+      // removed from the queue by ID when the review is cancelled
+      // while still QUEUED.  This also deduplicates — BullMQ will
+      // not add a second job with the same jobId.
+      await this.reviewQueue.add('review', payload, {
+        ...REVIEW_QUEUE_JOB_OPTIONS,
+        jobId: reviewId,
+      });
       this.logger.debug(
         `Enqueued review job ${reviewId} for ${owner}/${repo}#${pullNumber}`,
       );

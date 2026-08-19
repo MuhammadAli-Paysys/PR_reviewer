@@ -55,7 +55,17 @@ export function ReviewDetailPage() {
 
   const handleStopConfirm = async () => {
     if (!id) return;
-    await stopReview(id).unwrap();
+    try {
+      await stopReview(id).unwrap();
+    } catch (error) {
+      // The mutation may reject with a 409 Conflict if the review
+      // reached a terminal state concurrently, or a 404 if it was
+      // deleted.  Log it so the developer can diagnose; the dialog is
+      // still closed so the user can see the updated review status.
+      console.error('Failed to stop review:', error);
+    } finally {
+      setStopDialogOpen(false);
+    }
   };
 
   // ── Loading ──────────────────────────────────────────────────────────

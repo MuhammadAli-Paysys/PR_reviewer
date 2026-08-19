@@ -240,11 +240,23 @@ export class LLMProvider implements AIProvider {
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= this.config.maxRetries; attempt++) {
+      // If the caller has already aborted, don't start a new attempt.
+      if (options?.signal?.aborted) {
+        throw new AIProviderError('LLM request aborted by caller');
+      }
+
       try {
         const result = await this.doFetch(body, options);
         return result;
       } catch (err) {
         lastError = err;
+
+        // If the caller aborted the request, re-throw immediately without
+        // retrying. This distinguishes a caller-initiated abort from an
+        // internal timeout abort (which should be retried).
+        if (options?.signal?.aborted) {
+          throw err;
+        }
 
         const shouldRetry = this.isRetryable(err, attempt);
         if (!shouldRetry) {

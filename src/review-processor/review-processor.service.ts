@@ -335,12 +335,18 @@ export class ReviewProcessorService extends WorkerHost {
           },
         });
 
-        await this.progressService.report(
-          reviewId,
-          ReviewStage.STOPPED,
-          'Review was cancelled.',
-          STAGE_PROGRESS[ReviewStage.STOPPED],
-        );
+        try {
+          await this.progressService.report(
+            reviewId,
+            ReviewStage.STOPPED,
+            'Review was cancelled.',
+            STAGE_PROGRESS[ReviewStage.STOPPED],
+          );
+        } catch (reportError) {
+          this.logger.warn(
+            `Failed to report STOPPED progress for review ${reviewId}: ${reportError}`,
+          );
+        }
 
         // Do NOT re-throw — BullMQ should not retry a cancelled review.
         return;
@@ -437,20 +443,21 @@ export class ReviewProcessorService extends WorkerHost {
           throw new ReviewCancelledException(reviewId);
         }
 
-        // Partial failure: malformed response or timeout for this chunk.
-        // Log and skip — other chunks may still succeed.  A single slow
-        // or malformed chunk should not fail the entire review.
-        if (err instanceof AIReviewError) {
-          const reason =
-            err instanceof AIProviderError
-              ? 'provider error (timeout or API failure)'
-              : 'malformed response';
+        // Partial failure: malformed response for this chunk.
+        // Log and skip — other chunks may still succeed.  A single
+        // malformed chunk should not fail the entire review.
+        //
+        // AIProviderError (timeout, API failure, rate limit) is NOT
+        // skipped — it propagates immediately so BullMQ can retry the
+        // whole job.  There is no point skipping individual chunks when
+        // the upstream provider is down.
+        if (err instanceof AIReviewError && !(err instanceof AIProviderError)) {
           this.logger.warn(
-            `Skipping chunk ${chunk.filePath}:${chunk.startLine}-${chunk.endLine} (${reason}): ${err.message}`,
+            `Skipping chunk ${chunk.filePath}:${chunk.startLine}-${chunk.endLine} (malformed response): ${err.message}`,
           );
           continue;
         }
-        // Unexpected non-AI error — propagate for retry.
+        // AIProviderError or unexpected non-AI error — propagate for retry.
         throw err;
       }
 
