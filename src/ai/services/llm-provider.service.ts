@@ -65,6 +65,7 @@ export class LLMProvider implements AIProvider {
   async review(
     systemPrompt: string,
     userPrompt: string,
+    options?: { signal?: AbortSignal },
   ): Promise<{ response: AIReviewResponse; usage: TokenUsage; model: string }> {
     const body: ChatCompletionRequest = {
       model: this.config.model,
@@ -77,7 +78,7 @@ export class LLMProvider implements AIProvider {
       response_format: { type: 'json_object' },
     };
 
-    const raw = await this.fetchWithRetry(body);
+    const raw = await this.fetchWithRetry(body, options);
 
     const content = raw.choices?.[0]?.message?.content;
     if (content === null || content === undefined) {
@@ -122,13 +123,11 @@ export class LLMProvider implements AIProvider {
    * Extract a JSON object from the LLM completion text.
    *
    * Models occasionally ignore the `response_format: json_object`
-   * instruction and return prose with embedded JSON, or wrap the JSON
-   * in non-standard markdown fences (e.g. `!```!json`).  This method
+   * instruction and return prose with embedded JSON.  This method
    * tries, in order:
    *  1. Direct `JSON.parse`.
-   *  2. Strip markdown code fences (standard and non-standard) then parse.
+   *  2. Strip markdown code fences then parse.
    *  3. Find the first `{` … last `}` substring and parse that.
-   *  4. Aggressive cleaning: remove all non-JSON text outside braces.
    *
    * If all strategies fail, an {@link AIResponseValidationError} is
    * thrown (NOT an `AIProviderError`) so the review processor treats
@@ -143,9 +142,11 @@ export class LLMProvider implements AIProvider {
       // continue
     }
 
-    // Strategy 2: strip markdown code fences — standard and non-standard.
-    // Handles: ```json, ```, !```!json, !```, ~~~json, etc.
-    const stripped = this.stripCodeFences(content);
+    // Strategy 2: strip markdown code fences.
+    const stripped = content
+      .replace(/```(?:json)?\s*/g, '')
+      .replace(/```/g, '')
+      .trim();
     try {
       return JSON.parse(stripped);
     } catch {
@@ -153,10 +154,10 @@ export class LLMProvider implements AIProvider {
     }
 
     // Strategy 3: extract the outermost { … } substring.
-    const firstBrace = stripped.indexOf('{');
-    const lastBrace = stripped.lastIndexOf('}');
+    const firstBrace = content.indexOf('{');
+    const lastBrace = content.lastIndexOf('}');
     if (firstBrace !== -1 && lastBrace > firstBrace) {
-      const substring = stripped.slice(firstBrace, lastBrace + 1);
+      const substring = content.slice(firstBrace, lastBrace + 1);
       try {
         return JSON.parse(substring);
       } catch {
@@ -164,50 +165,11 @@ export class LLMProvider implements AIProvider {
       }
     }
 
-    // Strategy 4: aggressive cleaning — strip control chars and try again.
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      const cleaned = stripped
-        .slice(firstBrace, lastBrace + 1)
-        .replace(/[\u0000-\u001F\uFEFF]/g, '') // control chars + BOM
-        .replace(/,\s*([}\]])/g, '$1') // trailing commas
-        .replace(/\/\/.*$/gm, '') // single-line comments
-        .replace(/\/\*[\s\S]*?\*\//g, ''); // multi-line comments
-      try {
-        return JSON.parse(cleaned);
-      } catch {
-        // continue
-      }
-    }
-
-    this.logger.warn(
-      `Failed to parse LLM JSON response. Raw content (first 500 chars): ${content.slice(0, 500)}`,
-    );
-
     throw new AIResponseValidationError(
       `LLM completion is not valid JSON: "${content.slice(0, 300)}..."`,
       content,
       ['not-valid-json'],
     );
-  }
-
-  /**
-   * Strip markdown code fences from LLM output.
-   *
-   * Handles standard fences (```json, ```) and non-standard variants
-   * that some models produce (e.g. `!```!json`, `~~~json`).
-   */
-  private stripCodeFences(content: string): string {
-    return content
-      // Remove opening fences: ```json, ```, !```!json, !```, ~~~json, ~~~
-      .replace(/^\s*!?~~~(?:json)?\s*!?\n?/gi, '')
-      .replace(/^\s*!?```(?:json)?\s*!?\n?/gi, '')
-      // Remove closing fences: ```, !```, ~~~
-      .replace(/!?```\s*$/g, '')
-      .replace(/!?~~~\s*$/g, '')
-      // Remove any remaining inline fence markers
-      .replace(/!?```(?:json)?/g, '')
-      .replace(/!?~~~/g, '')
-      .trim();
   }
 
   /**
@@ -271,12 +233,15 @@ export class LLMProvider implements AIProvider {
    *  - HTTP 5xx (server error)
    *  - Network errors / AbortError (timeout)
    */
-  private async fetchWithRetry(body: ChatCompletionRequest): Promise<ChatCompletionResponse> {
+  private async fetchWithRetry(
+    body: ChatCompletionRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<ChatCompletionResponse> {
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= this.config.maxRetries; attempt++) {
       try {
-        const result = await this.doFetch(body);
+        const result = await this.doFetch(body, options);
         return result;
       } catch (err) {
         lastError = err;
@@ -302,9 +267,24 @@ export class LLMProvider implements AIProvider {
   /**
    * Single fetch attempt with timeout.
    */
-  private async doFetch(body: ChatCompletionRequest): Promise<ChatCompletionResponse> {
+  private async doFetch(
+    body: ChatCompletionRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<ChatCompletionResponse> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
+
+    // If the caller provides an external AbortSignal (e.g. for cancellation),
+    // propagate its abort to our controller so fetch() is terminated.
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        controller.abort();
+      } else {
+        options.signal.addEventListener('abort', () => controller.abort(), {
+          once: true,
+        });
+      }
+    }
 
     try {
       let res: Response;
@@ -320,6 +300,14 @@ export class LLMProvider implements AIProvider {
         });
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
+          // Distinguish caller-initiated abort from timeout.
+          if (options?.signal?.aborted) {
+            throw new AIProviderError(
+              'LLM request aborted by caller',
+              undefined,
+              err,
+            );
+          }
           throw new AIProviderError(
             `LLM request timed out after ${this.config.timeoutMs}ms`,
             undefined,

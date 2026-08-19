@@ -13,16 +13,21 @@ import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import Grid from '@mui/material/Grid2';
 import Link from '@mui/material/Link';
+import LinearProgress from '@mui/material/LinearProgress';
+import StopIcon from '@mui/icons-material/Stop';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
-import { useGetReviewQuery } from '@/store/api/reviewsApi';
+import { useGetReviewQuery, useStopReviewMutation } from '@/store/api/reviewsApi';
 import { ReviewStatus } from '@/types/api';
 import { ProgressStepper } from '@/components/ProgressStepper';
 import { FindingCard } from '@/components/FindingCard';
 import { RiskBadge } from '@/components/RiskBadge';
+import { ProgressFeed } from '@/components/ProgressFeed';
+import { StopReviewDialog } from '@/components/StopReviewDialog';
 import {
   isReviewFinished,
+  statusLabel,
   formatDuration,
   formatTokens,
   formatCost,
@@ -34,6 +39,8 @@ const POLL_INTERVAL = 3000;
 export function ReviewDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [shouldPoll, setShouldPoll] = useState(true);
+  const [stopDialogOpen, setStopDialogOpen] = useState(false);
+  const [stopReview] = useStopReviewMutation();
 
   const { data: review, isLoading, isError } = useGetReviewQuery(id!, {
     pollingInterval: shouldPoll ? POLL_INTERVAL : 0,
@@ -45,6 +52,11 @@ export function ReviewDetailPage() {
       setShouldPoll(false);
     }
   }, [review]);
+
+  const handleStopConfirm = async () => {
+    if (!id) return;
+    await stopReview(id).unwrap();
+  };
 
   // ── Loading ──────────────────────────────────────────────────────────
   if (isLoading) {
@@ -78,8 +90,13 @@ export function ReviewDetailPage() {
 
   const isFailed = review.status === ReviewStatus.FAILED;
   const isCompleted = review.status === ReviewStatus.COMPLETED;
+  const isStopped = review.status === ReviewStatus.STOPPED;
+  const isStopping = review.status === ReviewStatus.STOPPING;
+  const isProcessing = review.status === ReviewStatus.PROCESSING;
+  const isQueued = review.status === ReviewStatus.QUEUED;
   const findings = review.findings ?? [];
   const usage = review.usage;
+  const progressEvents = review.progressEvents ?? [];
 
   const copyPrUrl = () => {
     navigator.clipboard.writeText(review.pullRequest.url);
@@ -132,26 +149,71 @@ export function ReviewDetailPage() {
           </Box>
         </Box>
         {isCompleted && <RiskBadge risk={review.riskLevel} />}
+        {review.canStop && (
+          <Button
+            variant="outlined"
+            color="error"
+            startIcon={<StopIcon />}
+            onClick={() => setStopDialogOpen(true)}
+            disabled={isStopping}
+          >
+            {isStopping ? 'Stopping…' : 'Stop Review'}
+          </Button>
+        )}
       </Box>
 
-      {/* Progress / Failed state */}
-      {!isCompleted && (
+      {/* In-progress / Stopping state */}
+      {!isCompleted && !isFailed && !isStopped && (
         <Paper sx={{ p: 3, mb: 3 }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2 }}>
+            <Typography variant="subtitle1">
+              {statusLabel(review.status)}
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              {review.progress}%
+            </Typography>
+          </Box>
+          <LinearProgress
+            variant="determinate"
+            value={review.progress}
+            sx={{ mb: 2, height: 8, borderRadius: 4 }}
+          />
           <ProgressStepper status={review.status} />
-          {review.status === ReviewStatus.PROCESSING && (
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, justifyContent: 'center' }}>
+          {isProcessing && (
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, justifyContent: 'center', mt: 2 }}>
               <CircularProgress size={20} />
               <Typography color="text.secondary">
                 AI is analyzing the pull request…
               </Typography>
             </Box>
           )}
-          {review.status === ReviewStatus.QUEUED && (
-            <Typography color="text.secondary" align="center">
+          {isQueued && (
+            <Typography color="text.secondary" align="center" sx={{ mt: 2 }}>
               Review is queued and will start processing shortly.
             </Typography>
           )}
+          {isStopping && (
+            <Alert severity="warning" sx={{ mt: 2 }}>
+              Stop requested. The review will be cancelled at the next checkpoint.
+            </Alert>
+          )}
+          {progressEvents.length > 0 && (
+            <Box sx={{ mt: 3 }}>
+              <Typography variant="subtitle2" gutterBottom>
+                Activity
+              </Typography>
+              <ProgressFeed events={progressEvents} />
+            </Box>
+          )}
         </Paper>
+      )}
+
+      {/* Stopped state */}
+      {isStopped && (
+        <Alert severity="warning" sx={{ mb: 3 }}>
+          <AlertTitle>Review Stopped</AlertTitle>
+          This review was stopped before completion. Partial findings were not saved.
+        </Alert>
       )}
 
       {isFailed && (
@@ -264,6 +326,13 @@ export function ReviewDetailPage() {
           )}
         </>
       )}
+
+      {/* Stop confirmation dialog */}
+      <StopReviewDialog
+        open={stopDialogOpen}
+        onClose={() => setStopDialogOpen(false)}
+        onConfirm={handleStopConfirm}
+      />
     </Box>
   );
 }

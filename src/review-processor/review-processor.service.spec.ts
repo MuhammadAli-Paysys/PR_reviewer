@@ -6,6 +6,8 @@ import { GithubService } from '../github/services/github.service';
 import { DiffProcessorService } from '../diff/services/diff-processor.service';
 import { AIReviewService } from '../ai/services/ai-review.service';
 import { ReviewValidationService } from '../reviews/services/review-validation.service';
+import { ReviewProgressService } from '../reviews/services/review-progress.service';
+import { ReviewCancellationService } from '../reviews/services/review-cancellation.service';
 import { ReviewStatus } from '../reviews/enums/review-status.enum';
 import type { ReviewJobPayload } from '../review-queue/interfaces/review-job-payload.interface';
 import type { PullRequestMetadata } from '../github/interfaces/pull-request-metadata.interface';
@@ -131,6 +133,8 @@ describe('ReviewProcessorService', () => {
         { provide: DiffProcessorService, useValue: createMockDiff() },
         { provide: AIReviewService, useValue: createMockAI() },
         { provide: ReviewValidationService, useValue: createMockValidation() },
+        { provide: ReviewProgressService, useValue: createMockProgress() },
+        { provide: ReviewCancellationService, useValue: createMockCancellation() },
       ],
     }).compile();
 
@@ -185,6 +189,19 @@ describe('ReviewProcessorService', () => {
         accepted: [mockFinding],
         rejected: [],
       }),
+    };
+  }
+
+  function createMockProgress() {
+    return {
+      report: jest.fn().mockResolvedValue(undefined),
+    };
+  }
+
+  function createMockCancellation() {
+    return {
+      throwIfCancellationRequested: jest.fn().mockResolvedValue(undefined),
+      isCancellationRequested: jest.fn().mockResolvedValue(false),
     };
   }
 
@@ -374,19 +391,24 @@ describe('ReviewProcessorService', () => {
       expect(prisma.$transaction).toHaveBeenCalled();
     });
 
-    it('propagates AIProviderError immediately', async () => {
-      aiReviewService.review.mockRejectedValueOnce(
-        new AIProviderError('provider down', 503),
-      );
+    it('skips a chunk with provider error (timeout) but continues others', async () => {
+      const chunks: ReviewChunk[] = [
+        mockChunks[0],
+        { ...mockChunks[0], filePath: 'src/other.ts', startLine: 10, endLine: 20 },
+      ];
+      diffProcessor.process.mockReturnValueOnce(chunks);
 
-      await expect(service.process(makeJob())).rejects.toThrow(AIProviderError);
+      aiReviewService.review
+        .mockRejectedValueOnce(
+          new AIProviderError('LLM request timed out after 300000ms'),
+        )
+        .mockResolvedValueOnce(mockAIResult);
 
-      // Should mark as FAILED
-      expect(prisma.review.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({ status: ReviewStatus.FAILED }),
-        }),
-      );
+      await service.process(makeJob());
+
+      // Second chunk was still reviewed
+      expect(aiReviewService.review).toHaveBeenCalledTimes(2);
+      expect(prisma.$transaction).toHaveBeenCalled();
     });
   });
 

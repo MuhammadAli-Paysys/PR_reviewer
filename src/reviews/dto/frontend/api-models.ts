@@ -22,6 +22,25 @@ export enum ReviewStatus {
   PROCESSING = 'PROCESSING',
   COMPLETED = 'COMPLETED',
   FAILED = 'FAILED',
+  STOPPING = 'STOPPING',
+  STOPPED = 'STOPPED',
+}
+
+/** Granular pipeline stage for progress tracking. */
+export enum ReviewStage {
+  QUEUED = 'QUEUED',
+  INITIALIZING = 'INITIALIZING',
+  FETCHING_PULL_REQUEST = 'FETCHING_PULL_REQUEST',
+  FETCHING_FILES = 'FETCHING_FILES',
+  PROCESSING_DIFF = 'PROCESSING_DIFF',
+  ANALYZING = 'ANALYZING',
+  VALIDATING = 'VALIDATING',
+  GENERATING_SUMMARY = 'GENERATING_SUMMARY',
+  SAVING_RESULTS = 'SAVING_RESULTS',
+  COMPLETED = 'COMPLETED',
+  STOPPING = 'STOPPING',
+  STOPPED = 'STOPPED',
+  FAILED = 'FAILED',
 }
 
 /** Overall risk assessment for a review. */
@@ -94,6 +113,16 @@ export interface ReviewUsage {
   estimatedCost: number | null;
 }
 
+/** A single user-facing progress event in the review pipeline. */
+export interface ReviewProgressEvent {
+  id: string;
+  stage: ReviewStage;
+  message: string;
+  progress: number;
+  metadata?: Record<string, unknown> | null;
+  createdAt: string;
+}
+
 // ── Response models ────────────────────────────────────────────────────
 
 /**
@@ -103,6 +132,9 @@ export interface ReviewUsage {
  *   PROCESSING.
  * - `riskLevel` and `summary` are `null` until the review completes.
  * - When `status` is `FAILED`, `summary` contains the failure reason.
+ * - `stage`, `progress`, and `progressEvents` provide real-time
+ *   progress information for the frontend UI.
+ * - `canStop` is `true` when the review can be cancelled.
  */
 export interface ReviewDetail {
   id: string;
@@ -115,6 +147,10 @@ export interface ReviewDetail {
   pullRequest: ReviewPullRequest;
   findings: ReviewFinding[] | null;
   usage: ReviewUsage | null;
+  stage: ReviewStage | null;
+  progress: number;
+  canStop: boolean;
+  progressEvents: ReviewProgressEvent[] | null;
 }
 
 /** Summary item in the paginated list returned by `GET /reviews`. */

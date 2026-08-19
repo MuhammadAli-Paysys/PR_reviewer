@@ -37,12 +37,16 @@ export class AIReviewService {
   /**
    * Review a single chunk and return validated findings.
    *
-   * @param input  The structured review input for one chunk.
+   * @param input    The structured review input for one chunk.
+   * @param options  Optional request options (e.g. AbortSignal for cancellation).
    * @returns Validated findings, token usage, and model identifier.
    * @throws {AIResponseValidationError} if the LLM response is malformed.
    * @throws {AIReviewError} for provider or other AI-module failures.
    */
-  async review(input: AIReviewInput): Promise<AIReviewResult> {
+  async review(
+    input: AIReviewInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<AIReviewResult> {
     this.logger.log(
       `Reviewing ${input.chunk.filePath} (lines ${input.chunk.startLine}-${input.chunk.endLine}, ${input.chunk.changedLines.length} changed)`,
     );
@@ -51,7 +55,11 @@ export class AIReviewService {
 
     let rawResponse: { response: unknown; usage: TokenUsage; model: string };
     try {
-      rawResponse = await this.provider.review(AI_REVIEW_SYSTEM_PROMPT, userPrompt);
+      rawResponse = await this.provider.review(
+        AI_REVIEW_SYSTEM_PROMPT,
+        userPrompt,
+        options,
+      );
     } catch (err) {
       this.logger.error(
         `LLM provider call failed for ${input.chunk.filePath}: ${err instanceof Error ? err.message : String(err)}`,

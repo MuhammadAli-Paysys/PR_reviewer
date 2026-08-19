@@ -1,8 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, ConflictException } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import type { Queue } from 'bullmq';
 import { CreateReviewDto } from '../dto/create-review.dto.js';
 import { ReviewStatus } from '../enums/review-status.enum.js';
+import { ReviewStage } from '../enums/review-stage.enum.js';
 import type { ReviewResult } from '../interfaces/review-result.interface.js';
 import { PullRequestUrlParserService } from './pull-request-url-parser.service.js';
 import { GithubService } from '../../github/services/github.service.js';
@@ -109,6 +110,76 @@ export class ReviewsService {
 
     // ── 8. Return immediately ────────────────────────────────────────
     return this.toReviewResult(review, pullRequest, repo);
+  }
+
+  /**
+   * Request cooperative cancellation of an in-progress review.
+   *
+   * Sets `Review.cancelRequested = true` and `status = STOPPING`.
+   * The worker checks `cancelRequested` at each pipeline checkpoint
+   * and throws `ReviewCancelledException` when it is `true`.
+   *
+   * **Race condition handling:**
+   *   - If the review is already in a terminal state (COMPLETED, FAILED,
+   *     STOPPED), a `409 Conflict` is returned — there is nothing to stop.
+   *   - If the review is QUEUED, the job may not have been picked up yet.
+   *     We set `STOPPED` immediately since no worker is processing it.
+   *   - If the review is PROCESSING, we set `STOPPING` and let the worker
+   *     handle it at the next checkpoint.
+   *
+   * @throws {NotFoundException} if the review does not exist.
+   * @throws {ConflictException} if the review is already in a terminal state.
+   */
+  async stopReview(reviewId: string): Promise<{ id: string; status: ReviewStatus }> {
+    const review = await this.prisma.review.findUnique({
+      where: { id: reviewId },
+      select: { id: true, status: true },
+    });
+
+    if (!review) {
+      throw new NotFoundException(`Review with id "${reviewId}" not found.`);
+    }
+
+    // Terminal states — nothing to stop.
+    const terminalStates: ReviewStatus[] = [
+      ReviewStatus.COMPLETED,
+      ReviewStatus.FAILED,
+      ReviewStatus.STOPPED,
+    ];
+    if (terminalStates.includes(review.status as ReviewStatus)) {
+      throw new ConflictException(
+        `Review "${reviewId}" is already in terminal state "${review.status}".`,
+      );
+    }
+
+    // If QUEUED, no worker is processing it yet — mark STOPPED immediately.
+    if (review.status === ReviewStatus.QUEUED) {
+      await this.prisma.review.update({
+        where: { id: reviewId },
+        data: {
+          status: ReviewStatus.STOPPED,
+          cancelRequested: true,
+          currentStage: ReviewStage.STOPPED,
+          completedAt: new Date(),
+        },
+      });
+
+      this.logger.log(`Review ${reviewId} was QUEUED — marked STOPPED immediately`);
+      return { id: reviewId, status: ReviewStatus.STOPPED };
+    }
+
+    // PROCESSING — set STOPPING and let the worker handle it.
+    await this.prisma.review.update({
+      where: { id: reviewId },
+      data: {
+        status: ReviewStatus.STOPPING,
+        cancelRequested: true,
+        currentStage: ReviewStage.STOPPING,
+      },
+    });
+
+    this.logger.log(`Review ${reviewId} cancellation requested — marked STOPPING`);
+    return { id: reviewId, status: ReviewStatus.STOPPING };
   }
 
   // ── Private helpers ──────────────────────────────────────────────────

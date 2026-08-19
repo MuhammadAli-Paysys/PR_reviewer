@@ -45,6 +45,17 @@ export const reviewsApi = createApi({
             ]
           : [{ type: 'ReviewList' as const }],
     }),
+
+    stopReview: builder.mutation<{ id: string; status: ReviewStatus }, string>({
+      query: (id) => ({
+        url: `reviews/${id}/stop`,
+        method: 'POST',
+      }),
+      invalidatesTags: (_result, _error, id) => [
+        { type: 'Review', id },
+        'ReviewList',
+      ],
+    }),
   }),
 });
 
@@ -52,6 +63,7 @@ export const {
   useCreateReviewMutation,
   useGetReviewQuery,
   useListReviewsQuery,
+  useStopReviewMutation,
 } = reviewsApi;
 
 export type { ReviewStatus };
