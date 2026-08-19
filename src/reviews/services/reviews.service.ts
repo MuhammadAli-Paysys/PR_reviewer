@@ -1,8 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, ConflictException } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import type { Queue } from 'bullmq';
 import { CreateReviewDto } from '../dto/create-review.dto.js';
 import { ReviewStatus } from '../enums/review-status.enum.js';
+import { ReviewStage } from '../enums/review-stage.enum.js';
 import type { ReviewResult } from '../interfaces/review-result.interface.js';
 import { PullRequestUrlParserService } from './pull-request-url-parser.service.js';
 import { GithubService } from '../../github/services/github.service.js';
@@ -109,6 +110,101 @@ export class ReviewsService {
 
     // ── 8. Return immediately ────────────────────────────────────────
     return this.toReviewResult(review, pullRequest, repo);
+  }
+
+  /**
+   * Request cooperative cancellation of an in-progress review.
+   *
+   * Sets `Review.cancelRequested = true` and `status = STOPPING`.
+   * The worker checks `cancelRequested` at each pipeline checkpoint
+   * and throws `ReviewCancelledException` when it is `true`.
+   *
+   * **Race condition handling:**
+   *   - If the review is already in a terminal state (COMPLETED, FAILED,
+   *     STOPPED), a `409 Conflict` is returned — there is nothing to stop.
+   *   - If the review is QUEUED, the job may not have been picked up yet.
+   *     We set `STOPPED` immediately since no worker is processing it.
+   *   - If the review is PROCESSING, we set `STOPPING` and let the worker
+   *     handle it at the next checkpoint.
+   *
+   * @throws {NotFoundException} if the review does not exist.
+   * @throws {ConflictException} if the review is already in a terminal state.
+   */
+  async stopReview(reviewId: string): Promise<{ id: string; status: ReviewStatus }> {
+    const review = await this.prisma.review.findUnique({
+      where: { id: reviewId },
+      select: { id: true, status: true },
+    });
+
+    if (!review) {
+      throw new NotFoundException(`Review with id "${reviewId}" not found.`);
+    }
+
+    // Terminal states — nothing to stop.
+    const terminalStates: ReviewStatus[] = [
+      ReviewStatus.COMPLETED,
+      ReviewStatus.FAILED,
+      ReviewStatus.STOPPED,
+    ];
+    if (terminalStates.includes(review.status as ReviewStatus)) {
+      throw new ConflictException(
+        `Review "${reviewId}" is already in terminal state "${review.status}".`,
+      );
+    }
+
+    // If QUEUED, no worker is processing it yet — mark STOPPED immediately
+    // and remove the pending job from the BullMQ queue so it is never
+    // picked up by a worker.
+    if (review.status === ReviewStatus.QUEUED) {
+      await this.prisma.review.update({
+        where: { id: reviewId },
+        data: {
+          status: ReviewStatus.STOPPED,
+          cancelRequested: true,
+          currentStage: ReviewStage.STOPPED,
+          completedAt: new Date(),
+        },
+      });
+
+      // Remove the pending job from the queue.  The job was enqueued
+      // with `jobId = reviewId`, so we can remove it by that ID.
+      // If the job was already picked up or removed (e.g. by
+      // removeOnComplete), this is a no-op — log and continue.
+      try {
+        await this.reviewQueue.remove(reviewId);
+      } catch (error) {
+        this.logger.warn(
+          `Failed to remove review ${reviewId} from queue: ${this.formatError(error)}`,
+        );
+      }
+
+      this.logger.log(`Review ${reviewId} was QUEUED — marked STOPPED immediately`);
+      return { id: reviewId, status: ReviewStatus.STOPPED };
+    }
+
+    // PROCESSING — set STOPPING and let the worker handle it.
+    // Use a conditional updateMany so the write only applies if the
+    // status is still PROCESSING.  This closes the race window between
+    // the initial read above and this write: if the worker has already
+    // moved the review to a terminal state, the update is a no-op and
+    // we report the conflict to the caller.
+    const result = await this.prisma.review.updateMany({
+      where: { id: reviewId, status: ReviewStatus.PROCESSING },
+      data: {
+        status: ReviewStatus.STOPPING,
+        cancelRequested: true,
+        currentStage: ReviewStage.STOPPING,
+      },
+    });
+
+    if (result.count === 0) {
+      throw new ConflictException(
+        `Review "${reviewId}" status changed concurrently — could not transition to STOPPING.`,
+      );
+    }
+
+    this.logger.log(`Review ${reviewId} cancellation requested — marked STOPPING`);
+    return { id: reviewId, status: ReviewStatus.STOPPING };
   }
 
   // ── Private helpers ──────────────────────────────────────────────────
@@ -233,7 +329,14 @@ export class ReviewsService {
     const payload: ReviewJobPayload = { reviewId };
 
     try {
-      await this.reviewQueue.add('review', payload, REVIEW_QUEUE_JOB_OPTIONS);
+      // Use the reviewId as the BullMQ jobId so the job can be
+      // removed from the queue by ID when the review is cancelled
+      // while still QUEUED.  This also deduplicates — BullMQ will
+      // not add a second job with the same jobId.
+      await this.reviewQueue.add('review', payload, {
+        ...REVIEW_QUEUE_JOB_OPTIONS,
+        jobId: reviewId,
+      });
       this.logger.debug(
         `Enqueued review job ${reviewId} for ${owner}/${repo}#${pullNumber}`,
       );

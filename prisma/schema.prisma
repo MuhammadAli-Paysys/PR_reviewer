@@ -22,6 +22,26 @@ enum ReviewStatus {
   PROCESSING  // Worker is fetching files and/or running AI analysis
   COMPLETED   // Review finished successfully, comments persisted
   FAILED      // Review failed — see Review.failureReason
+  STOPPING    // User requested cancellation — worker will stop at next checkpoint
+  STOPPED     // Review was cancelled by the user
+}
+
+/// Granular pipeline stages for progress tracking.
+/// Each stage maps to a specific percentage range in the review pipeline.
+enum ReviewStage {
+  QUEUED                // 0% — job enqueued, waiting for worker
+  INITIALIZING          // 5% — worker loaded the review, verifying eligibility
+  FETCHING_PULL_REQUEST // 10% — fetching PR metadata from GitHub
+  FETCHING_FILES        // 20% — fetching changed files from GitHub
+  PROCESSING_DIFF       // 30% — diff processor splitting files into chunks
+  ANALYZING             // 35–75% — AI reviewing each chunk (dynamic)
+  VALIDATING            // 80% — validating AI findings against changed lines
+  GENERATING_SUMMARY    // 88% — generating overall review summary
+  SAVING_RESULTS        // 94% — persisting comments, usage, risk level
+  COMPLETED             // 100% — review finished successfully
+  STOPPING              // Cancellation requested, transitioning to STOPPED
+  STOPPED               // Review was cancelled
+  FAILED                // Review failed
 }
 
 /// Overall risk assessment produced by the AI reviewer.
@@ -180,6 +200,17 @@ model Review {
   /// How this review was triggered.
   trigger ReviewTrigger @default(MANUAL)
 
+  /// Set to `true` by the stop endpoint to request cooperative cancellation.
+  /// The worker checks this flag at checkpoints and throws
+  /// `ReviewCancelledException` when it is `true`.
+  cancelRequested Boolean @default(false)
+
+  /// Current granular pipeline stage (for progress UI).
+  currentStage ReviewStage?
+
+  /// Overall progress percentage 0–100 (for progress bar).
+  progress Int @default(0)
+
   // ── Relations ──────────────────────────────────────────────────────
   pullRequestId String
   pullRequest   PullRequest @relation(fields: [pullRequestId], references: [id], onDelete: Cascade)
@@ -187,8 +218,9 @@ model Review {
   userId String?
   user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
 
-  comments ReviewComment[]
-  usage    ReviewUsage?
+  comments       ReviewComment[]
+  usage          ReviewUsage?
+  progressEvents ReviewProgressEvent[]
 
   // ── Timestamps ─────────────────────────────────────────────────────
   startedAt   DateTime?
@@ -231,6 +263,36 @@ model ReviewComment {
   @@index([filePath])
   @@index([severity])
   @@map("review_comments")
+}
+
+/// A user-facing progress event emitted by the worker at each pipeline stage.
+///
+/// These events feed the frontend activity feed and progress bar.
+/// They are **separate from backend logs** — messages here are safe to
+/// show to end users (no secrets, no stack traces, no internal paths).
+model ReviewProgressEvent {
+  id       String @id @default(uuid())
+  reviewId String
+  review   Review @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  /// The pipeline stage this event corresponds to.
+  stage ReviewStage
+
+  /// User-friendly message describing what is happening (safe for frontend).
+  message String
+
+  /// Progress percentage at the time of this event (0–100).
+  progress Int
+
+  /// Optional structured metadata (e.g. chunk index, file count).
+  /// Stored as JSON — never contains secrets or internal paths.
+  metadata Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([reviewId])
+  @@index([stage])
+  @@map("review_progress_events")
 }
 
 /// Token usage and cost tracking for a single review.

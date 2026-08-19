@@ -16,15 +16,15 @@ export function isValidPrUrl(url: string): boolean {
 // ── Status helpers ─────────────────────────────────────────────────────
 
 export function isReviewFinished(status: ReviewStatus): boolean {
-  return status === ReviewStatus.COMPLETED || status === ReviewStatus.FAILED;
+  return (
+    status === ReviewStatus.COMPLETED ||
+    status === ReviewStatus.FAILED ||
+    status === ReviewStatus.STOPPED
+  );
 }
 
 /**
  * Map backend status to a human-readable progress label.
- *
- * The backend exposes only QUEUED / PROCESSING / COMPLETED / FAILED.
- * We do NOT invent intermediate backend states — PROCESSING covers
- * "fetching", "analyzing", and "validating" on the backend side.
  */
 export function statusLabel(status: ReviewStatus): string {
   switch (status) {
@@ -36,6 +36,10 @@ export function statusLabel(status: ReviewStatus): string {
       return 'Completed';
     case ReviewStatus.FAILED:
       return 'Failed';
+    case ReviewStatus.STOPPING:
+      return 'Stopping';
+    case ReviewStatus.STOPPED:
+      return 'Stopped';
   }
 }
 

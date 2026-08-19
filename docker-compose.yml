@@ -85,9 +85,8 @@ services:
       - ./src:/app/src
       - ./prisma:/app/prisma
       - ./test:/app/test
-      # Persist generated Prisma client across rebuilds.
+      # Persist installed dependencies across rebuilds.
       - /app/node_modules
-      - /app/generated
     ports:
       - "3000:3000"
     depends_on:
@@ -131,7 +130,6 @@ services:
       - ./prisma:/app/prisma
       - ./test:/app/test
       - /app/node_modules
-      - /app/generated
     depends_on:
       postgres:
         condition: service_healthy

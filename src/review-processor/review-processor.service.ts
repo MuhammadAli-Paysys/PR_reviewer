@@ -7,7 +7,15 @@ import { GithubService } from '../github/services/github.service.js';
 import { DiffProcessorService } from '../diff/services/diff-processor.service.js';
 import { AIReviewService } from '../ai/services/ai-review.service.js';
 import { ReviewValidationService } from '../reviews/services/review-validation.service.js';
+import { ReviewProgressService } from '../reviews/services/review-progress.service.js';
+import { ReviewCancellationService } from '../reviews/services/review-cancellation.service.js';
 import { ReviewStatus } from '../reviews/enums/review-status.enum.js';
+import {
+  ReviewStage,
+  STAGE_PROGRESS,
+  analyzingProgress,
+} from '../reviews/enums/review-stage.enum.js';
+import { ReviewCancelledException } from './review-cancelled.exception.js';
 import { CommentSeverity, CommentCategory } from '../../generated/prisma/client.js';
 import type { ReviewJobPayload } from '../review-queue/interfaces/review-job-payload.interface.js';
 import type { PullRequestMetadata } from '../github/interfaces/pull-request-metadata.interface.js';
@@ -77,6 +85,8 @@ export class ReviewProcessorService extends WorkerHost {
     private readonly diffProcessor: DiffProcessorService,
     private readonly aiReviewService: AIReviewService,
     private readonly validationService: ReviewValidationService,
+    private readonly progressService: ReviewProgressService,
+    private readonly cancellationService: ReviewCancellationService,
   ) {
     super();
   }
@@ -131,6 +141,9 @@ export class ReviewProcessorService extends WorkerHost {
       return;
     }
 
+    // ── Cancellation checkpoint: before starting ─────────────────────
+    await this.cancellationService.throwIfCancellationRequested(reviewId);
+
     // ── 3. Set status → PROCESSING ───────────────────────────────────
     await this.prisma.review.update({
       where: { id: reviewId },
@@ -139,6 +152,14 @@ export class ReviewProcessorService extends WorkerHost {
         startedAt: review.startedAt ?? new Date(),
       },
     });
+
+    // ── Progress: INITIALIZING (5%) ──────────────────────────────────
+    await this.progressService.report(
+      reviewId,
+      ReviewStage.INITIALIZING,
+      'Starting review…',
+      STAGE_PROGRESS[ReviewStage.INITIALIZING],
+    );
 
     const startTime = Date.now();
 
@@ -149,7 +170,18 @@ export class ReviewProcessorService extends WorkerHost {
       const repoName = repository.name;
       const prNumber = pullRequest.number;
 
+      // ── Cancellation checkpoint: before GitHub calls ──────────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
       // ── 4. Fetch current PR metadata from GitHub ──────────────────
+      // ── Progress: FETCHING_PULL_REQUEST (10%) ─────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.FETCHING_PULL_REQUEST,
+        'Fetching pull request metadata…',
+        STAGE_PROGRESS[ReviewStage.FETCHING_PULL_REQUEST],
+      );
+
       const prMetadata = await this.githubService.getPullRequestMetadata(
         owner,
         repoName,
@@ -165,14 +197,36 @@ export class ReviewProcessorService extends WorkerHost {
         return;
       }
 
+      // ── Cancellation checkpoint: before fetching files ────────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
       // ── 6. Fetch all changed files from GitHub ────────────────────
+      // ── Progress: FETCHING_FILES (20%) ────────────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.FETCHING_FILES,
+        'Fetching changed files…',
+        STAGE_PROGRESS[ReviewStage.FETCHING_FILES],
+      );
+
       const files = await this.githubService.getPullRequestFiles(
         owner,
         repoName,
         prNumber,
       );
 
+      // ── Cancellation checkpoint: before diff processing ───────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
       // ── 7. DiffProcessorService → ReviewChunk[] ───────────────────
+      // ── Progress: PROCESSING_DIFF (30%) ───────────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.PROCESSING_DIFF,
+        `Processing diff (${files.length} files)…`,
+        STAGE_PROGRESS[ReviewStage.PROCESSING_DIFF],
+      );
+
       const chunks = this.diffProcessor.process(files);
 
       if (chunks.length === 0) {
@@ -187,34 +241,117 @@ export class ReviewProcessorService extends WorkerHost {
         return;
       }
 
+      // ── Cancellation checkpoint: before AI analysis ───────────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
       // ── 8 + 9. Send chunks to AI + aggregate findings ─────────────
+      // ── Progress: ANALYZING (35–75%, dynamic) ─────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.ANALYZING,
+        `Analyzing ${chunks.length} chunk(s) with AI…`,
+        STAGE_PROGRESS[ReviewStage.ANALYZING],
+        { totalChunks: chunks.length },
+      );
+
       const { findings, usage } = await this.reviewChunks(
+        reviewId,
         chunks,
         owner,
         repoName,
         prMetadata,
       );
 
+      // ── Cancellation checkpoint: before validation ────────────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
       // ── 10. Pass through ReviewValidationService ───────────────────
+      // ── Progress: VALIDATING (80%) ────────────────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.VALIDATING,
+        'Validating findings…',
+        STAGE_PROGRESS[ReviewStage.VALIDATING],
+      );
+
       const changedLinesMap = this.buildChangedLinesMap(chunks);
       const { accepted } = this.validationService.validate(
         findings,
         changedLinesMap,
       );
 
+      // ── Cancellation checkpoint: before summary ───────────────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
       // ── 11. Generate summary ──────────────────────────────────────
+      // ── Progress: GENERATING_SUMMARY (88%) ────────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.GENERATING_SUMMARY,
+        'Generating review summary…',
+        STAGE_PROGRESS[ReviewStage.GENERATING_SUMMARY],
+      );
+
       const summary = this.generateSummary(accepted);
 
+      // ── Cancellation checkpoint: before saving ────────────────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
       // ── 12. Store ReviewComments ──────────────────────────────────
+      // ── Progress: SAVING_RESULTS (94%) ────────────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.SAVING_RESULTS,
+        'Saving review results…',
+        STAGE_PROGRESS[ReviewStage.SAVING_RESULTS],
+      );
+
       await this.storeComments(reviewId, accepted);
 
       // ── 13 + 14 + 15. Store usage, risk level, complete ───────────
       await this.completeReview(reviewId, accepted, startTime, usage, summary);
 
+      // ── Progress: COMPLETED (100%) ────────────────────────────────
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.COMPLETED,
+        `Review completed: ${accepted.length} finding(s).`,
+        STAGE_PROGRESS[ReviewStage.COMPLETED],
+      );
+
       this.logger.log(
         `Review ${reviewId} completed: ${accepted.length} findings, risk=${calculateRiskLevel(accepted.map((f) => f.severity))}`,
       );
     } catch (error) {
+      // ── Cooperative cancellation: mark STOPPED, do NOT re-throw ──
+      if (error instanceof ReviewCancelledException) {
+        this.logger.log(`Review ${reviewId} was cancelled by the user`);
+
+        await this.prisma.review.update({
+          where: { id: reviewId },
+          data: {
+            status: ReviewStatus.STOPPED,
+            completedAt: new Date(),
+          },
+        });
+
+        try {
+          await this.progressService.report(
+            reviewId,
+            ReviewStage.STOPPED,
+            'Review was cancelled.',
+            STAGE_PROGRESS[ReviewStage.STOPPED],
+          );
+        } catch (reportError) {
+          this.logger.warn(
+            `Failed to report STOPPED progress for review ${reviewId}: ${reportError}`,
+          );
+        }
+
+        // Do NOT re-throw — BullMQ should not retry a cancelled review.
+        return;
+      }
+
       const reason = this.formatError(error);
       this.logger.error(`Review ${reviewId} failed: ${reason}`);
 
@@ -236,8 +373,15 @@ export class ReviewProcessorService extends WorkerHost {
    * unreachable (AIProviderError), the error propagates immediately
    * because there is no point retrying individual chunks when the
    * upstream is down.
+   *
+   * A cancellation checkpoint is checked before each chunk, and an
+   * `AbortController` is set up so that if cancellation is requested
+   * mid-chunk, the in-flight LLM fetch is aborted.
+   *
+   * Progress is reported dynamically: 35% + (processed/total × 40%).
    */
   private async reviewChunks(
+    reviewId: string,
     chunks: ReviewChunk[],
     owner: string,
     repoName: string,
@@ -249,7 +393,26 @@ export class ReviewProcessorService extends WorkerHost {
     let totalTokens = 0;
     let model = 'unknown';
 
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+
+      // ── Cancellation checkpoint: before each chunk ────────────────
+      await this.cancellationService.throwIfCancellationRequested(reviewId);
+
+      // ── Set up AbortController for this chunk ─────────────────────
+      // If cancellation is requested during the LLM call, the abort
+      // signal fires and the fetch() is terminated.
+      const abortController = new AbortController();
+      const cancelCheck = this.cancellationService
+        .isCancellationRequested(reviewId)
+        .then((requested) => {
+          if (requested) abortController.abort();
+        });
+      // Catch the promise to avoid unhandled rejection if the DB
+      // query fails — the checkpoint at the next iteration will
+      // handle it properly.
+      cancelCheck.catch(() => {});
+
       const input: AIReviewInput = {
         repository: { owner, name: repoName },
         pullRequest: {
@@ -271,17 +434,30 @@ export class ReviewProcessorService extends WorkerHost {
 
       let result: AIReviewResult;
       try {
-        result = await this.aiReviewService.review(input);
+        result = await this.aiReviewService.review(input, {
+          signal: abortController.signal,
+        });
       } catch (err) {
+        // If the abort was triggered, propagate as cancellation.
+        if (abortController.signal.aborted) {
+          throw new ReviewCancelledException(reviewId);
+        }
+
         // Partial failure: malformed response for this chunk.
-        // Log and skip — other chunks may still succeed.
+        // Log and skip — other chunks may still succeed.  A single
+        // malformed chunk should not fail the entire review.
+        //
+        // AIProviderError (timeout, API failure, rate limit) is NOT
+        // skipped — it propagates immediately so BullMQ can retry the
+        // whole job.  There is no point skipping individual chunks when
+        // the upstream provider is down.
         if (err instanceof AIReviewError && !(err instanceof AIProviderError)) {
           this.logger.warn(
-            `Skipping chunk ${chunk.filePath}:${chunk.startLine}-${chunk.endLine}: ${err.message}`,
+            `Skipping chunk ${chunk.filePath}:${chunk.startLine}-${chunk.endLine} (malformed response): ${err.message}`,
           );
           continue;
         }
-        // Provider-level failure — propagate for retry.
+        // AIProviderError or unexpected non-AI error — propagate for retry.
         throw err;
       }
 
@@ -290,6 +466,16 @@ export class ReviewProcessorService extends WorkerHost {
       completionTokens += result.usage.completionTokens;
       totalTokens += result.usage.totalTokens;
       model = result.model;
+
+      // ── Progress: dynamic ANALYZING (35–75%) ─────────────────────
+      const chunkProgress = analyzingProgress(i + 1, chunks.length);
+      await this.progressService.report(
+        reviewId,
+        ReviewStage.ANALYZING,
+        `Analyzed chunk ${i + 1}/${chunks.length}: ${chunk.filePath}`,
+        chunkProgress,
+        { chunkIndex: i + 1, totalChunks: chunks.length },
+      );
     }
 
     return {

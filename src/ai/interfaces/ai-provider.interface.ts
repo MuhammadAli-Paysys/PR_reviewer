@@ -24,11 +24,13 @@ export interface AIProvider {
    *                       behaviour (kept outside the service implementation).
    * @param userPrompt    The user-level message containing the diff and
    *                       metadata built by {@link ReviewPromptBuilder}.
+   * @param options       Optional request options.
    * @returns The raw structured response and token-usage statistics.
    */
   review(
     systemPrompt: string,
     userPrompt: string,
+    options?: { signal?: AbortSignal },
   ): Promise<{ response: AIReviewResponse; usage: TokenUsage; model: string }>;
 }
 

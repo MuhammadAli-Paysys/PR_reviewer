@@ -9,6 +9,24 @@ export enum ReviewStatus {
   PROCESSING = 'PROCESSING',
   COMPLETED = 'COMPLETED',
   FAILED = 'FAILED',
+  STOPPING = 'STOPPING',
+  STOPPED = 'STOPPED',
+}
+
+export enum ReviewStage {
+  QUEUED = 'QUEUED',
+  INITIALIZING = 'INITIALIZING',
+  FETCHING_PULL_REQUEST = 'FETCHING_PULL_REQUEST',
+  FETCHING_FILES = 'FETCHING_FILES',
+  PROCESSING_DIFF = 'PROCESSING_DIFF',
+  ANALYZING = 'ANALYZING',
+  VALIDATING = 'VALIDATING',
+  GENERATING_SUMMARY = 'GENERATING_SUMMARY',
+  SAVING_RESULTS = 'SAVING_RESULTS',
+  COMPLETED = 'COMPLETED',
+  STOPPING = 'STOPPING',
+  STOPPED = 'STOPPED',
+  FAILED = 'FAILED',
 }
 
 export enum RiskLevel {
@@ -67,6 +85,15 @@ export interface ReviewUsage {
   estimatedCost: number | null;
 }
 
+export interface ReviewProgressEvent {
+  id: string;
+  stage: ReviewStage;
+  message: string;
+  progress: number;
+  metadata?: Record<string, unknown> | null;
+  createdAt: string;
+}
+
 export interface ReviewDetail {
   id: string;
   status: ReviewStatus;
@@ -78,6 +105,10 @@ export interface ReviewDetail {
   pullRequest: ReviewPullRequest;
   findings: ReviewFinding[] | null;
   usage: ReviewUsage | null;
+  stage: ReviewStage | null;
+  progress: number;
+  canStop: boolean;
+  progressEvents: ReviewProgressEvent[] | null;
 }
 
 export interface ReviewSummary {

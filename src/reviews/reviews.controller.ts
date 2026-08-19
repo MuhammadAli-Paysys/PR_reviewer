@@ -30,6 +30,7 @@ import { ReviewQueryService } from './services/review-query.service.js';
  *   POST   /reviews         — create a new review (enqueue job)
  *   GET    /reviews         — list reviews (paginated, filterable)
  *   GET    /reviews/:id     — get a single review with full detail
+ *   POST   /reviews/:id/stop — request cooperative cancellation
  */
 @Controller('reviews')
 export class ReviewsController {
@@ -72,5 +73,21 @@ export class ReviewsController {
   @Get(':id')
   async getReview(@Param('id') id: string): Promise<ReviewDetailDto> {
     return this.reviewQueryService.findById(id);
+  }
+
+  /**
+   * POST /reviews/:id/stop
+   *
+   * Requests cooperative cancellation of an in-progress review.
+   * The worker will stop at the next pipeline checkpoint.
+   *
+   * 200:  { id, status } — status will be STOPPING or STOPPED
+   * 404:  Review not found
+   * 409:  Review is already in a terminal state
+   */
+  @Post(':id/stop')
+  @HttpCode(HttpStatus.OK)
+  async stopReview(@Param('id') id: string): Promise<{ id: string; status: string }> {
+    return this.reviewsService.stopReview(id);
   }
 }

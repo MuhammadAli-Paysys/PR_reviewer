@@ -10,6 +10,7 @@ import {
   CommentSeverity,
   CommentCategory,
 } from '../../../generated/prisma/client.js';
+import { ReviewStage } from '../enums/review-stage.enum.js';
 import type { ReviewDetailDto } from '../dto/review-detail.dto.js';
 import type { ReviewListDto } from '../dto/review-list.dto.js';
 import type { ReviewQueryDto } from '../dto/review-query.dto.js';
@@ -50,6 +51,10 @@ export class ReviewQueryService {
         },
         comments: true,
         usage: true,
+        progressEvents: {
+          orderBy: { createdAt: 'desc' },
+          take: 50, // most recent 50 events for the activity feed
+        },
       },
     });
 
@@ -110,10 +115,12 @@ export class ReviewQueryService {
 
   /**
    * Map a Prisma review row (with pullRequest + repository + comments
-   * + usage) to the `ReviewDetailDto` shape.
+   * + usage + progressEvents) to the `ReviewDetailDto` shape.
    *
    * Findings and usage are only included when the review is COMPLETED.
    * For FAILED reviews, the `summary` field carries the failure reason.
+   * Progress events are included for all non-terminal states (and for
+   * recently completed/stopped reviews so the feed can show the history).
    */
   private toDetailDto(
     review: ReviewWithRelations,
@@ -122,6 +129,11 @@ export class ReviewQueryService {
     const repository = pullRequest.repository;
 
     const isCompleted = review.status === ReviewStatus.COMPLETED;
+
+    // canStop is true for QUEUED and PROCESSING (and STOPPING is transitional).
+    const canStop =
+      review.status === ReviewStatus.QUEUED ||
+      review.status === ReviewStatus.PROCESSING;
 
     return {
       id: review.id,
@@ -162,6 +174,19 @@ export class ReviewQueryService {
             processingDurationMs: review.usage.processingDuration,
             estimatedCost: review.usage.estimatedCost,
           }
+        : null,
+      stage: review.currentStage ? (review.currentStage as ReviewStage) : null,
+      progress: review.progress ?? 0,
+      canStop,
+      progressEvents: review.progressEvents
+        ? review.progressEvents.map((e) => ({
+            id: e.id,
+            stage: e.stage as ReviewStage,
+            message: e.message,
+            progress: e.progress,
+            metadata: e.metadata as Record<string, unknown> | null,
+            createdAt: e.createdAt.toISOString(),
+          }))
         : null,
     };
   }
@@ -221,6 +246,8 @@ type ReviewWithPullRequest = {
 };
 
 type ReviewWithRelations = ReviewWithPullRequest & {
+  currentStage: string | null;
+  progress: number;
   comments: Array<{
     filePath: string;
     line: number | null;
@@ -239,4 +266,12 @@ type ReviewWithRelations = ReviewWithPullRequest & {
     model: string;
     processingDuration: number;
   } | null;
+  progressEvents: Array<{
+    id: string;
+    stage: string;
+    message: string;
+    progress: number;
+    metadata: unknown;
+    createdAt: Date;
+  }> | null;
 };
